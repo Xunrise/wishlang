@@ -39,6 +39,9 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Disposer
 import com.intellij.openapi.util.Key
 import com.intellij.util.EnvironmentUtil
+import com.intellij.openapi.actionSystem.DataContext
+import com.intellij.openapi.editor.Caret
+import com.intellij.openapi.editor.actionSystem.EditorActionHandler
 
 /**
  * `wishlang pseudo --json`: every fold in Document offsets, nested as zoom levels (class, then its
@@ -134,14 +137,14 @@ private class PseudoRenderer(val region: FoldRegion, val text: String, val spans
     }
 }
 
-private val PSEUDO = Key.create<Pseudo>("wish.pseudo")
+internal val PSEUDO = Key.create<Pseudo>("wish.pseudo")
 
 /**
  * The pseudo folds of one editor, until toggled off. Lines a collapsed fold touches are guarded, so a
  * stray keystroke can't change code you are not looking at; fully expanded lines stay editable, and
  * the folds move with the edits.
  */
-private class Pseudo(val editor: Editor) : Disposable {
+internal class Pseudo(val editor: Editor) : Disposable {
     /** Our fold regions and what each one reads as. */
     var regions: Map<FoldRegion, PseudoRegion> = emptyMap()
     /** The IDE's own folds that crossed ours (a code block's braces inside a step): rebuilt when we go. */
@@ -177,8 +180,39 @@ private class Pseudo(val editor: Editor) : Disposable {
         }, this)
     }
 
+    /** Our folds on screen on [line]: a collapsed fold is one screen line, whichever source line the caret is on. */
+    fun onLine(line: Int): List<Map.Entry<FoldRegion, PseudoRegion>> {
+        val doc = editor.document
+        return visible().entries.filter { (r, _) -> doc.getLineNumber(r.startOffset) <= line && line <= doc.getLineNumber(r.endOffset) }
+    }
+
+    /** Zoom in on [line]: open its class, method or step one level and put the caret on the first line inside. */
+    fun zoomIn(line: Int) {
+        val doc = editor.document
+        val r = onLine(line).filter { !it.value.detail }.minByOrNull { it.value.zoom }?.key ?: return
+        editor.foldingModel.runBatchFoldingOperation { r.isExpanded = true }
+        val inside = visible().entries.filter { (o, p) -> !p.detail && o !== r && r.startOffset <= o.startOffset && o.endOffset <= r.endOffset }.minByOrNull { it.key.startOffset }
+        if (inside != null) return editor.caretModel.moveToOffset(inside.key.startOffset)
+        val first = doc.getLineNumber(r.startOffset)
+        val text = doc.charsSequence.subSequence(doc.getLineStartOffset(first), doc.getLineEndOffset(first))
+        editor.caretModel.moveToOffset(doc.getLineStartOffset(first) + text.takeWhile { it == ' ' }.length)
+    }
+
+    /** Zoom out from [offset]: fold the innermost open class, method or step around it and put the caret on its line. */
+    fun zoomOut(offset: Int) {
+        val r = regions.entries.filter { (r, p) -> !p.detail && r.isValid && r.isExpanded && r.startOffset <= offset && offset <= r.endOffset }
+            .minByOrNull { it.key.endOffset - it.key.startOffset }?.key ?: return
+        editor.foldingModel.runBatchFoldingOperation { r.isExpanded = false }
+        editor.caretModel.moveToOffset(r.startOffset)
+    }
+
+    /** The whole file at one zoom: 0 classes, 1 methods, 2 steps, 3 code. Detail folds stay as they are. */
+    fun zoomTo(zoom: Int) {
+        editor.foldingModel.runBatchFoldingOperation { regions.forEach { (r, p) -> if (r.isValid && !p.detail) r.isExpanded = p.zoom < zoom } }
+    }
+
     /** Our collapsed folds that are not inside another collapsed fold: exactly the ones on screen. */
-    private fun visible(): Map<FoldRegion, PseudoRegion> {
+    fun visible(): Map<FoldRegion, PseudoRegion> {
         val collapsed = editor.foldingModel.allFoldRegions.filter { it.isValid && !it.isExpanded }
         return regions.filter { (r, _) ->
             r.isValid && !r.isExpanded && collapsed.none { o ->
@@ -293,15 +327,49 @@ class ReadAsPseudocode : ToggleAction(), DumbAware {
     override fun setSelected(e: AnActionEvent, state: Boolean) {
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return
         if (!state) return clear(editor)
-        val text = editor.document.text
-        val stamp = editor.document.modificationStamp
-        object : Task.Backgroundable(e.project, "Reading as pseudocode", true) {
-            override fun run(indicator: ProgressIndicator) {
-                val file = pseudoOf(project, text) ?: return
-                ApplicationManager.getApplication().invokeLater {
-                    if (!editor.isDisposed && editor.document.modificationStamp == stamp) applyPseudo(editor, pseudoRegions(file))
-                }
-            }
-        }.queue()
+        refold(e.project, editor, 0)
     }
 }
+
+/** Reads [editor]'s document as pseudocode and shows it opened down to [zoom] (0 classes, 2 steps). */
+internal fun refold(project: Project?, editor: Editor, zoom: Int) {
+    val text = editor.document.text
+    val stamp = editor.document.modificationStamp
+    object : Task.Backgroundable(project, "Reading as pseudocode", true) {
+        override fun run(indicator: ProgressIndicator) {
+            val file = pseudoOf(project, text) ?: return
+            ApplicationManager.getApplication().invokeLater {
+                if (editor.isDisposed || editor.document.modificationStamp != stamp) return@invokeLater
+                applyPseudo(editor, pseudoRegions(file))
+                editor.getUserData(PSEUDO)?.zoomTo(zoom)
+            }
+        }
+    }.queue()
+}
+
+/** IntelliJ's own fold actions, read as zoom while the file shows as pseudocode; otherwise they fold as usual. */
+internal abstract class ZoomKey(private val original: EditorActionHandler) : EditorActionHandler() {
+    abstract fun zoom(p: Pseudo, editor: Editor)
+
+    override fun isEnabledForCaret(editor: Editor, caret: Caret, ctx: DataContext?) = editor.getUserData(PSEUDO) != null || original.isEnabled(editor, caret, ctx)
+
+    override fun doExecute(editor: Editor, caret: Caret?, ctx: DataContext?) {
+        val p = editor.getUserData(PSEUDO) ?: return original.execute(editor, caret, ctx)
+        zoom(p, editor)
+    }
+}
+
+internal fun caretLine(e: Editor) = e.document.getLineNumber(e.caretModel.offset)
+
+/** Expand: open the line under the caret one level. */
+internal class ZoomIn(o: EditorActionHandler) : ZoomKey(o) { override fun zoom(p: Pseudo, editor: Editor) = p.zoomIn(caretLine(editor)) }
+/** Collapse: fold the level the caret is in. */
+internal class ZoomOut(o: EditorActionHandler) : ZoomKey(o) { override fun zoom(p: Pseudo, editor: Editor) = p.zoomOut(editor.caretModel.offset) }
+/** Collapse all: classes only. */
+internal class ZoomAllOut(o: EditorActionHandler) : ZoomKey(o) { override fun zoom(p: Pseudo, editor: Editor) = p.zoomTo(0) }
+/** Expand all: all code. */
+internal class ZoomAllIn(o: EditorActionHandler) : ZoomKey(o) { override fun zoom(p: Pseudo, editor: Editor) = p.zoomTo(3) }
+/** Expand to level 1, 2, 3: methods, steps, code. */
+internal class ZoomLevel1(o: EditorActionHandler) : ZoomKey(o) { override fun zoom(p: Pseudo, editor: Editor) = p.zoomTo(1) }
+internal class ZoomLevel2(o: EditorActionHandler) : ZoomKey(o) { override fun zoom(p: Pseudo, editor: Editor) = p.zoomTo(2) }
+internal class ZoomLevel3(o: EditorActionHandler) : ZoomKey(o) { override fun zoom(p: Pseudo, editor: Editor) = p.zoomTo(3) }
