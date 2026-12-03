@@ -1,6 +1,7 @@
 package wish
 
 import com.google.gson.Gson
+import java.io.File
 import com.intellij.codeInsight.folding.CodeFoldingManager
 import com.intellij.notification.NotificationGroupManager
 import com.intellij.notification.NotificationType
@@ -296,14 +297,20 @@ internal fun applyPseudo(editor: Editor, regions: List<PseudoRegion>) {
 private fun notify(project: Project?, message: String) =
     NotificationGroupManager.getInstance().getNotificationGroup("Wish").createNotification(message, NotificationType.WARNING).notify(project)
 
-/** Runs `wishlang pseudo --json -` on [text]; null and a notification when it fails. */
-private fun pseudoOf(project: Project?, text: String): PseudoFile? {
+/**
+ * Runs `wishlang pseudo --json -` on [text] in [dir], the file's folder, so the CLI sees whether the
+ * file is in a wish project; null and a notification when it fails.
+ */
+private fun pseudoOf(project: Project?, text: String, dir: File?): PseudoFile? {
     val bin = wishBinary()
     if (!bin.canExecute()) {
         project?.let(::notifyMissing)
         return null
     }
-    val p = ProcessBuilder(bin.path, "pseudo", "--json", "-").apply { environment().putAll(EnvironmentUtil.getEnvironmentMap()) }.start()
+    val p = ProcessBuilder(bin.path, "pseudo", "--json", "-").apply {
+        environment().putAll(EnvironmentUtil.getEnvironmentMap())
+        dir?.takeIf { it.isDirectory }?.let(::directory)
+    }.start()
     p.outputStream.use { it.write(text.toByteArray()) }
     val out = p.inputStream.bufferedReader().readText()
     val err = p.errorStream.bufferedReader().readText()
@@ -336,9 +343,10 @@ class ReadAsPseudocode : ToggleAction(), DumbAware {
 internal fun refold(project: Project?, editor: Editor, zoom: Int) {
     val text = editor.document.text
     val stamp = editor.document.modificationStamp
+    val dir = com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getFile(editor.document)?.parent?.path?.let(::File)
     object : Task.Backgroundable(project, "Reading as pseudocode", true) {
         override fun run(indicator: ProgressIndicator) {
-            val file = pseudoOf(project, text) ?: return
+            val file = pseudoOf(project, text, dir) ?: return
             ApplicationManager.getApplication().invokeLater {
                 if (editor.isDisposed || editor.document.modificationStamp != stamp) return@invokeLater
                 applyPseudo(editor, pseudoRegions(file))
