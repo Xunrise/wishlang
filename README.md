@@ -147,6 +147,24 @@ Imports, Javadoc, annotations, modifiers, types, fields and constructors that on
 
 In IntelliJ, **Read as Pseudocode** (editor and diff context menu, <kbd>⌥⇧⌘P</kbd> / <kbd>Ctrl+Alt+Shift+P</kbd>) applies the same folds to the open editor, including both sides of a diff or pull request review. The file opens as one line per class, coloured like the code. Clicking a line opens one level: the class's methods, then a method's steps, then a step's code; clicking a class heading or a signature folds its class or method back. Lines under a collapsed fold can't be edited, fully expanded lines can. Toggle again to restore the code.
 
+### Writing in the pseudocode
+
+Inside a wish project (a `wish.toml` above the file), the pseudocode is also where you write. Saving the file starts a cycle, and Claude writes the code under your lines.
+
+- **Step:** a `//` comment that opens a statement directly in a method body. The statements down to the next such comment fulfil it.
+- **Outcome:** a step with extra indentation after `//`, two spaces per level (`//   text` is one level, at most three). It is the case the step above it handles.
+- **Method line:** a `//` comment between members, like `// cancel(id) → String: cancels an unshipped order`. Claude declares the method right below it, with a body of step comments. When the part before `: ` contains `(`, only the part after it is shown.
+
+A file with written steps is read from those comments without calling Claude, and a call to a method you wrote shows that method's line as a step. A blank line separates a method line from the method below it.
+
+In IntelliJ, while a file shows as pseudocode:
+
+- <kbd>Enter</kbd> on a step or method line asks for a new step or method below it and saves, which starts the cycle. When it finishes, the file is read as pseudocode again, opened to its steps.
+- <kbd>Tab</kbd> and <kbd>Shift+Tab</kbd> on a line you wrote move that line only; the next cycle moves its code with it. On a step, Tab makes it an outcome of the step above (Tab on a method's first step does nothing), and Shift+Tab lifts an outcome back, then moves a top-level step out of its method as a method line. On a method line, Tab moves it into the method above as that method's last step.
+- The editor's fold keys zoom: <kbd>⌘+</kbd> opens the line under the caret one level, <kbd>⌘-</kbd> folds the level around it, collapse all shows classes only, expand all shows all code, and expand to level 1, 2 or 3 shows methods, steps or code.
+
+On any other line, and when the file is not shown as pseudocode, these keys do what they always do.
+
 ## Ticket tracing
 
 When the branch belongs to a ticket, wish traces generated code back to the ticket's problems. It works with protoflow notes:

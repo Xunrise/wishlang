@@ -6,6 +6,7 @@ All notable changes are listed here. Versions follow [semver](https://semver.org
 
 ### Added
 - `wishlang pseudo`: reads any Java file as pseudocode you zoom into: each class as one line, then one line per method, then each method's business steps. The IntelliJ plugin's **Read as Pseudocode** action applies the same folds in editors and diffs.
+- Write mode: in a wish project, `wishlang pseudo` reads `//` step comments, outcomes (further indented) and method lines from the file, and the cycle that saving starts writes the code under them. In IntelliJ's pseudocode view, Enter, Tab and Shift+Tab write and move those lines, and the editor's fold keys zoom between classes, methods, steps and code.
 - Neovim plugin (`nvim/`): starts `wishlang lsp` for Rust and Java, tints generated code, hover reasons, code lenses for Implement and Accept/Reject, `:WishLog` and `:WishTicket`, and `:checkhealth wishlang`.
 
 ## [0.1.1] - 2026-11-20
