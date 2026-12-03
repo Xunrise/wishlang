@@ -515,6 +515,91 @@ pub fn baseline(m: &Method, src: &str) -> Vec<Step> {
     steps
 }
 
+/// Write mode: a `//` comment that opens a statement directly in a method body is a step the user
+/// wrote; that statement and the ones up to the next such comment fulfil it. A statement that calls
+/// a method the user wrote (see [`wishes`]) is a step of its own showing that method's line.
+/// `invoked` is [`invocations`]. None when the body has no written step.
+pub fn authored(m: &Method, src: &str, wishes: &HashMap<String, String>, invoked: &[(usize, String)]) -> Option<Vec<Step>> {
+    let mut steps: Vec<Step> = Vec::new();
+    let me = m.short.split('(').next().unwrap_or("");
+    for u in &m.units {
+        match src[u.start..u.end].trim_start().strip_prefix("//") {
+            // `//   text`: two more spaces per level, an outcome of the step above.
+            Some(rest) => {
+                let line = rest.lines().next().unwrap_or("");
+                let depth = ((line.len() - line.trim_start().len()).saturating_sub(1) / 2).min(3);
+                steps.push(Step { from: u.id.clone(), to: u.id.clone(), depth, text: line.trim().to_string() })
+            }
+            None => {
+                let call = invoked.iter().filter(|(at, _)| (u.start..u.end).contains(at)).find_map(|(_, name)| wishes.get(name).filter(|_| name != me));
+                match call {
+                    Some(text) if !steps.is_empty() => steps.push(Step { from: u.id.clone(), to: u.id.clone(), depth: 0, text: text.clone() }),
+                    _ => steps.last_mut()?.to = u.id.clone(),
+                }
+            }
+        }
+    }
+    (!steps.is_empty()).then_some(steps)
+}
+
+/// Start byte and name of every call of a method of the same class: `f(x)` and `this.f(x)`.
+pub fn invocations(src: &str) -> Vec<(usize, String)> {
+    let Some(tree) = java::parse_tree(src) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "method_invocation" && n.child_by_field_name("object").is_none_or(|o| o.kind() == "this") {
+            if let Some(name) = n.child_by_field_name("name") {
+                out.push((n.start_byte(), java::text(name, src).to_string()));
+            }
+        }
+        let mut cur = n.walk();
+        stack.extend(n.named_children(&mut cur));
+    }
+    out
+}
+
+/// Method name → the line the user wrote above it.
+pub fn wishes(src: &str, methods: &[Method]) -> HashMap<String, String> {
+    methods.iter().filter_map(|m| Some((m.short.split('(').next()?.to_string(), wished(m, src)?))).collect()
+}
+
+fn first_sentence(docs: &str) -> String {
+    let t = squash(docs.split('<').next().unwrap_or(""));
+    t.split_once(". ").map_or(t.trim_end_matches('.').to_string(), |(a, _)| a.to_string())
+}
+
+/// The method line the user wrote above a method: a `//` comment it starts with.
+fn wished(m: &Method, src: &str) -> Option<String> {
+    let line = src[m.decl.0..m.decl.1].strip_prefix("//")?.lines().next()?.trim();
+    // `cancel(id) → String: cancels …`: the signature shows anyway, keep what it does.
+    Some(line.split_once(": ").filter(|(head, _)| head.contains('(')).map_or(line, |(_, what)| what).to_string())
+}
+
+/// Answers from the file itself, no Claude: written steps, and outlines from the first sentence of
+/// each Javadoc. None when no method has a written step. ponytail: methods without written steps
+/// get the baseline; ask Claude for those if mixed files matter.
+pub fn written(src: &str, methods: &[Method]) -> Result<Option<Vec<Answer>>> {
+    let wishes = wishes(src, methods);
+    let invoked = invocations(src);
+    let steps: Vec<Option<Vec<Step>>> = methods.iter().map(|m| authored(m, src, &wishes, &invoked)).collect();
+    if steps.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let docs: HashMap<String, String> = java::parse(src)?.into_iter().map(|i| (i.path, first_sentence(&i.docs))).collect();
+    let mut out: Vec<Answer> = methods
+        .iter()
+        .zip(steps)
+        .map(|(m, s)| Answer { path: m.path.clone(), outline: wished(m, src).or_else(|| docs.get(&m.path).cloned()).unwrap_or_default(), steps: s.unwrap_or_else(|| baseline(m, src)) })
+        .collect();
+    for (path, outline) in docs {
+        if !out.iter().any(|a| a.path == path) {
+            out.push(Answer { path, outline, steps: Vec::new() });
+        }
+    }
+    Ok(Some(out))
+}
+
 /// Folds for every method: the model's steps where they check out, the baseline otherwise.
 pub fn fold_all(src: &str, methods: &[Method], answers: &[Answer]) -> Vec<Folded> {
     let by_path: HashMap<&str, &Answer> = answers.iter().map(|a| (a.path.as_str(), a)).collect();
@@ -560,9 +645,12 @@ fn squash(s: &str) -> String {
 /// Where a member starts once the comments directly above it are counted in.
 fn member_start(n: Node) -> usize {
     let mut start = n.start_byte();
+    let mut row = n.start_position().row;
     let mut p = n.prev_sibling();
-    while let Some(c) = p.filter(|c| is_comment(*c)) {
+    // A blank line ends the comments that belong to the member.
+    while let Some(c) = p.filter(|c| is_comment(*c) && c.end_position().row + 1 >= row) {
         start = c.start_byte();
+        row = c.start_position().row;
         p = c.prev_sibling();
     }
     start
@@ -1020,6 +1108,16 @@ fn read_input(file: &str) -> Result<String> {
     }
 }
 
+/// Is the file (or the current directory, for stdin) inside a wish project?
+fn in_project(file: &str) -> bool {
+    let dir = match Path::new(file).parent() {
+        Some(d) if file != "-" => d.to_path_buf(),
+        _ => PathBuf::new(),
+    };
+    let dir = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir };
+    dir.canonicalize().ok().and_then(|d| crate::project::Project::discover_from(&d)).is_some()
+}
+
 /// `wishlang pseudo`.
 pub fn run(file: &str, json_out: bool, zoom: u8, baseline_only: bool) -> Result<String> {
     let src = read_input(file)?;
@@ -1027,7 +1125,10 @@ pub fn run(file: &str, json_out: bool, zoom: u8, baseline_only: bool) -> Result<
     let answers = if baseline_only {
         ms.iter().map(|m| Answer { path: m.path.clone(), outline: String::new(), steps: baseline(m, &src) }).collect()
     } else {
-        answers(&src, &ms, &model())?
+        match in_project(file).then(|| written(&src, &ms)).transpose()?.flatten() {
+            Some(a) => a,
+            None => answers(&src, &ms, &model())?,
+        }
     };
     let folded = fold_all(&src, &ms, &answers);
     let folds = all_folds(&src, &folded, &answers);
@@ -1239,6 +1340,86 @@ mod tests {
         assert!(h.folds.iter().all(|f| f.start > h.body.0 && f.end < h.body.1));
     }
 
+    /// Tests that point WISH_CLAUDE / WISHLANG_HOME at a fake run one at a time.
+    static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn written_steps(src: &str, name: &str) -> Vec<Step> {
+        let ms = methods(src).unwrap();
+        let a = written(src, &ms).unwrap().expect("written steps");
+        a.into_iter().find(|a| a.path.ends_with(name)).unwrap().steps
+    }
+
+    const WRITTEN: &str = "class A {\n  void f(int id) {\n    // check it\n    a();\n    //   missing → none\n    b();\n    //     deeper\n    c();\n  }\n}\n";
+
+    #[test]
+    fn written_steps_and_outcomes_from_indent() {
+        let steps = written_steps(WRITTEN, ".f");
+        let got: Vec<(usize, &str)> = steps.iter().map(|s| (s.depth, s.text.as_str())).collect();
+        assert_eq!(got, [(0, "check it"), (1, "missing → none"), (2, "deeper")]);
+        assert_eq!((steps[0].from.as_str(), steps[0].to.as_str()), ("1", "1"));
+        let deep = "class A {\n  void f() {\n    // a\n    x();\n    //             far\n    y();\n  }\n}\n";
+        assert_eq!(written_steps(deep, ".f")[1].depth, 3, "depth is capped");
+    }
+
+    const CALLS: &str = "class A {\n  void f() {\n    // first\n    x();\n    refund(1);\n    this.refund(2);\n    other.refund(3);\n    f();\n    // last\n    y();\n  }\n  void h() {\n    refund(1);\n    // late\n    y();\n  }\n  // refund(amount) → void: pays the money back\n  void refund(int a) {\n    // pay\n    refund(a);\n    z();\n  }\n  void x() {} void y() {} void z() {}\n}\n";
+
+    #[test]
+    fn a_call_shows_the_callee_line_unless_qualified_self_or_first() {
+        let steps = written_steps(CALLS, ".f");
+        let got: Vec<(&str, &str, &str)> = steps.iter().map(|s| (s.from.as_str(), s.to.as_str(), s.text.as_str())).collect();
+        // `other.refund` and the self-call `f()` extend the step above; the unqualified and `this.` calls are steps.
+        assert_eq!(got, [("1", "1", "first"), ("2", "2", "pays the money back"), ("3", "5", "pays the money back"), ("6", "6", "last")], "{got:?}");
+        let own = written_steps(CALLS, ".refund");
+        assert_eq!(own.len(), 1, "a self-call is no step: {own:?}");
+        let ms = methods(CALLS).unwrap();
+        let h = method(&ms, ".h");
+        assert!(authored(h, CALLS, &wishes(CALLS, &ms), &invocations(CALLS)).is_none(), "a call before the first step extends nothing");
+    }
+
+    #[test]
+    fn method_line_loses_its_signature_and_a_blank_line_separates_wishes() {
+        let src = "class A {\n  // cancel(id) → String: cancels the order\n  String cancel(int id) { return \"\"; }\n  // free text wish\n\n  void g() {}\n  void f() {\n    // go\n    g();\n  }\n}\n";
+        let ms = methods(src).unwrap();
+        let w = wishes(src, &ms);
+        assert_eq!(w.get("cancel").map(String::as_str), Some("cancels the order"));
+        assert_eq!(w.get("g"), None, "the comment above the blank line is not g's");
+        let plain = "class A {\n  // does it: really\n  void h() {}\n  void f() {\n    // go\n    h();\n  }\n}\n";
+        assert_eq!(wishes(plain, &methods(plain).unwrap()).get("h").map(String::as_str), Some("does it: really"));
+    }
+
+    #[test]
+    fn written_file_skips_claude_only_inside_a_wish_project() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("wish-written-{}", std::process::id()));
+        let project = dir.join("project");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(project.join("wish.toml"), "").unwrap();
+        let count = dir.join("count");
+        let fake = dir.join("claude");
+        let answer = json!({"structured_output": {"outlines": [{"path": "A.f", "outline": "does f"}], "methods": [{"path": "A.f", "steps": [{"from": "1", "to": "1", "depth": 0, "text": "one"}, {"from": "2", "to": "2", "depth": 0, "text": "two"}]}]}});
+        std::fs::write(&fake, format!("#!/bin/sh\ncat > /dev/null\necho x >> '{}'\necho '{}'\n", count.display(), answer)).unwrap();
+        std::process::Command::new("chmod").arg("+x").arg(&fake).status().unwrap();
+        // SAFETY: tests touching these variables hold ENV.
+        unsafe {
+            std::env::set_var("WISH_CLAUDE", &fake);
+            std::env::set_var("WISHLANG_HOME", dir.join("home"));
+        }
+        let src = "class A {\n  void f() {\n    // one\n    a();\n    // two\n    b();\n  }\n  void a() {} void b() {}\n}\n";
+        let calls = || std::fs::read_to_string(&count).map_or(0, |s| s.lines().count());
+        let inside = project.join("A.java");
+        std::fs::write(&inside, src).unwrap();
+        let text = run(inside.to_str().unwrap(), false, 2, false).unwrap();
+        assert!(text.contains("    one\n    two\n"), "{text}");
+        assert_eq!(calls(), 0, "inside a wish project the written steps are enough");
+        let elsewhere = outside.join("A.java");
+        std::fs::write(&elsewhere, src).unwrap();
+        run(elsewhere.to_str().unwrap(), false, 0, false).unwrap();
+        assert_eq!(calls(), 1, "outside a wish project it asks Claude");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn steps_only(folded: &[Folded]) -> Vec<Fold> {
         folded.iter().flat_map(|f| f.folds.clone()).collect()
     }
@@ -1340,6 +1521,7 @@ mod tests {
 
     #[test]
     fn cache_and_stdin_through_a_fake_claude() {
+        let _env = ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("wish-pseudo-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let count = dir.join("count");
