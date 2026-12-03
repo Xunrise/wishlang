@@ -171,6 +171,7 @@ internal class Pseudo(val editor: Editor) : Disposable {
         (editor.foldingModel as? FoldingModelEx)?.addListener(object : FoldingListener {
             override fun onFoldProcessingEnd() { later() }
         }, this)
+        watchCycles(editor, this)
         editor.addEditorMouseListener(object : EditorMouseListener {
             override fun mouseClicked(e: EditorMouseEvent) {
                 val r = (e.inlay?.renderer as? PseudoRenderer)?.region ?: return
@@ -326,7 +327,7 @@ class ReadAsPseudocode : ToggleAction(), DumbAware {
 
     override fun setSelected(e: AnActionEvent, state: Boolean) {
         val editor = e.getData(CommonDataKeys.EDITOR) ?: return
-        if (!state) return clear(editor)
+        if (!state) return clear(editor).also { editor.putUserData(WRITING, null) }
         refold(e.project, editor, 0)
     }
 }

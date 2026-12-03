@@ -1,5 +1,6 @@
 package wish
 
+import com.intellij.application.options.CodeStyle
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 
@@ -88,6 +89,144 @@ class WriteModeTest : BasePlatformTestCase() {
         assertFalse(pseudoActive(myFixture.editor))
         myFixture.editor.caretModel.moveToOffset(src.indexOf("a();"))
         myFixture.performEditorAction("CollapseRegion")
+        assertFalse(pseudoActive(myFixture.editor))
+    }
+
+    // ---- write mode ----
+
+    private val written = """
+        class A {
+          // cancel(id) → void: cancels it
+          void cancel(int id) {
+            // check it
+            a();
+            // pay
+            b();
+          }
+
+          // refund it
+          void refund() {
+          }
+        }
+    """.trimIndent() + "\n"
+
+    /** [text] shown as pseudocode, one fold per `from`..`to` (inclusive) marker pair, at [zoom] (DETAIL: a heading). */
+    private fun fold(text: String, zoom: Int, vararg folds: Triple<String, String, Int>) {
+        myFixture.configureByText("A.java", text)
+        applyPseudo(myFixture.editor, listOf(PseudoRegion(0, text.length, "class A", zoom = 0)) + folds.map { (from, to, z) ->
+            val start = text.indexOf(from)
+            PseudoRegion(start, text.indexOf(to, start) + to.length, from, zoom = z)
+        })
+        pseudo.zoomTo(zoom)
+        PlatformTestUtil.dispatchAllInvocationEventsInIdeEventQueue()
+    }
+
+    private fun foldWritten(zoom: Int) = fold(written, zoom,
+        Triple("// cancel", "  }", 1), Triple("// cancel", "{", DETAIL),
+        Triple("// check it", "a();", 2), Triple("// pay", "b();", 2),
+        Triple("// refund it", "  }", 1))
+
+    private val text get() = myFixture.editor.document.text
+
+    private fun lineOf(marker: String) = myFixture.editor.document.getLineNumber(text.indexOf(marker))
+
+    fun testEnterBelowAStepWritesASiblingStep() {
+        foldWritten(2)
+        assertNotNull(writeBelow(myFixture.editor, lineOf("// check it"), "  log it "))
+        assertEquals(written.replace("    a();\n", "    a();\n    // log it\n"), text)
+        assertEquals(true, myFixture.editor.getUserData(WRITING))
+    }
+
+    fun testEnterBelowAMethodWritesAMethodWishAfterIt() {
+        foldWritten(1)
+        val at = writeBelow(myFixture.editor, lineOf("// cancel"), "free text")
+        assertEquals(text.indexOf("free text"), at)
+        assertEquals(written.replace("  }\n\n  // refund", "  }\n\n  // free text\n\n  // refund"), text)
+    }
+
+    fun testEnterOnTheSignatureOfAnOpenMethodAlsoWritesBelowTheMethod() {
+        foldWritten(2)
+        assertNotNull(writeBelow(myFixture.editor, lineOf("void cancel(int id) {"), "free text"))
+        assertTrue(text.contains("  }\n\n  // free text\n\n  // refund"))
+        assertNull("not on a step or method", writeBelow(myFixture.editor, lineOf("class A"), "x"))
+    }
+
+    fun testTabAndShiftTabChangeAStepsDepth() {
+        foldWritten(2)
+        val line = lineOf("// pay")
+        assertTrue(shiftLine(myFixture.editor, line, 1))
+        assertEquals(written.replace("    // pay", "    //   pay"), text)
+        assertTrue(shiftLine(myFixture.editor, line, 1))
+        assertEquals(written.replace("    // pay", "    //     pay"), text)
+        assertTrue(shiftLine(myFixture.editor, line, -1))
+        assertTrue(shiftLine(myFixture.editor, line, -1))
+        assertEquals(written, text)
+    }
+
+    fun testTabStopsAtDepthThree() {
+        foldWritten(2)
+        val line = lineOf("// pay")
+        repeat(5) { shiftLine(myFixture.editor, line, 1) }
+        assertEquals(written.replace("    // pay", "    //" + " ".repeat(7) + "pay"), text)
+    }
+
+    fun testShiftTabOnATopLevelStepLeavesTheMethodAsAMethodWish() {
+        foldWritten(2)
+        assertTrue(shiftLine(myFixture.editor, lineOf("// pay"), -1))
+        assertEquals(written.replace("    // pay\n", "").replace("  }\n\n  // refund", "  }\n\n  // pay\n\n  // refund"), text)
+    }
+
+    fun testTabOnAMethodsFirstStepDoesNothingButStaysOurs() {
+        foldWritten(2)
+        assertTrue(shiftLine(myFixture.editor, lineOf("// check it"), 1))
+        assertEquals(written, text)
+        assertEquals(null, myFixture.editor.getUserData(WRITING))
+    }
+
+    fun testTabOnAMethodWishMakesItTheLastStepOfTheMethodAbove() {
+        foldWritten(1)
+        assertTrue(shiftLine(myFixture.editor, lineOf("// refund it"), 1))
+        assertEquals(written.replace("  // refund it\n", "").replace("    b();\n", "    b();\n    // refund it\n"), text)
+    }
+
+    fun testShiftTabOnAMethodWishIsTheNormalKey() {
+        foldWritten(1)
+        assertFalse(shiftLine(myFixture.editor, lineOf("// refund it"), -1))
+        assertEquals(written, text)
+    }
+
+    fun testAMethodWishMovedIntoAnEmptyMethodIndentsOneLevelDeeper() {
+        val src = "class A {\n  void a() {\n  }\n\n  // do b\n  void b() {\n  }\n}\n"
+        fold(src, 1, Triple("void a", "  }", 1), Triple("// do b", "  }", 1))
+        assertTrue(shiftLine(myFixture.editor, lineOf("// do b"), 1))
+        val unit = " ".repeat(CodeStyle.getIndentOptions(myFixture.file).INDENT_SIZE)
+        assertEquals("class A {\n  void a() {\n  $unit// do b\n  }\n\n  void b() {\n  }\n}\n", text)
+    }
+
+    fun testAMethodWishMovedIntoAOneLineMethodOpensItsBraces() {
+        val src = "class A {\n  void a() {}\n\n  // do b\n  void b() {\n  }\n}\n"
+        fold(src, 1, Triple("void a", "}", 1), Triple("// do b", "  }", 1))
+        assertTrue(shiftLine(myFixture.editor, lineOf("// do b"), 1))
+        val unit = " ".repeat(CodeStyle.getIndentOptions(myFixture.file).INDENT_SIZE)
+        assertEquals("class A {\n  void a() {\n  $unit// do b\n  }\n\n  void b() {\n  }\n}\n", text)
+    }
+
+    fun testTabOnCodeOrAnotherLineIsNotOurs() {
+        val src = "class A {\n  void f() {\n    a();\n  }\n}\n"
+        fold(src, 2, Triple("void f", "  }", 1), Triple("a();", "a();", 2))
+        assertFalse("a step of code, not one you wrote", shiftLine(myFixture.editor, lineOf("a();"), 1))
+        assertFalse(shiftLine(myFixture.editor, lineOf("class A"), 1))
+        assertEquals(src, text)
+    }
+
+    fun testEnterAndTabAreNormalWhenNotShownAsPseudocode() {
+        myFixture.configureByText("A.java", "class A {\n  void f() {<caret>}\n}\n")
+        val lines = myFixture.editor.document.lineCount
+        myFixture.performEditorAction("EditorEnter")
+        assertTrue(myFixture.editor.document.lineCount > lines)
+        val before = text
+        myFixture.performEditorAction("EditorTab")
+        assertTrue(text.length > before.length)
         assertFalse(pseudoActive(myFixture.editor))
     }
 }

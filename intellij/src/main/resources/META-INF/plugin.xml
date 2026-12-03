@@ -25,6 +25,9 @@ Rust is supported in Zed through the wishlang extension.</p>
   <depends optional="true" config-file="wish-vcs.xml">com.intellij.platform.vcs</depends>
 
   <extensions defaultExtensionNs="com.intellij">
+    <editorActionHandler action="EditorEnter" implementationClass="wish.PseudoEnter" order="first"/>
+    <editorActionHandler action="EditorTab" implementationClass="wish.LevelDown" order="first"/>
+    <editorActionHandler action="EditorUnindentSelection" implementationClass="wish.LevelUp" order="first"/>
     <editorActionHandler action="ExpandRegion" implementationClass="wish.ZoomIn" order="first"/>
     <editorActionHandler action="CollapseRegion" implementationClass="wish.ZoomOut" order="first"/>
     <editorActionHandler action="CollapseAllRegions" implementationClass="wish.ZoomAllOut" order="first"/>
