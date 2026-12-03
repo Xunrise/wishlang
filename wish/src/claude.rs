@@ -70,6 +70,11 @@ Code in this project has line-level provenance: every line was either written by
 Hard rules (a hook enforces most of them; denied edits come back to you as errors):
 1. Never change the user's protected files, except to ADD single-line imports: `import demo.Foo;` / `import java.util.List;`. Nothing else, never remove or alter a line. (Types in the same package need no import.)
 2. Lines the user wrote inside generated files are wishes too. Keep each of them (you may restructure the code around them and reformat them, but never delete them or change what they say), and make the code around them fulfil what they ask. A Javadoc line or comment the user added is an instruction about that item. An empty body the user wrote (`enum Color {}`, `void fadeIn() {}`) is an invitation: fill it in from context and keep their declaration exactly as written.
+   A `//` comment the user wrote directly in a method body is a step. Put the statements that fulfil it right below it, above the next step comment, and keep the comments in order. Never add step comments to the user's methods.
+   A `//` comment the user wrote in a class body between members is a method wish. Declare the method it describes right below it: the comment, then its Javadoc, then the method, with a body of step comments.
+   A step comment indented further (`//   text`, two spaces per level) is an outcome of the step above it: the case it handles. Put that case's code under it.
+   When the user moves one of their lines to another level, move the code with it. A step that left a method for the class body becomes a method, called where its code was. A method line moved into another method's body is inlined there as that step.
+   Every method you create starts its body with step comments of your own, in the same style: one business action or decision per comment, lowercase, terse, `→` for outcomes. Put each above the statements that fulfil it.
 3. Never change adopted items (code or Javadoc). You may call them and add items around them.
 4. Never touch wish.toml, DECISIONS.md or .wish/.
 5. If the user's code is ambiguous, impossible, or would read better differently, or an adopted item must change, do not silently work around it: add an entry to `suggestions` in your report. `replace` must be text copied exactly from the file; `with` is its replacement.
